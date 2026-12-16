@@ -164,6 +164,52 @@ class TestEvaluateNoSideEffects:
         assert not list(Path(evaluation_result.output_dir).rglob("metrics.csv"))
 
 
+class TestEvaluateFPFNOutputs:
+    """``evaluate()`` writes side-by-side FP/FN comparison images by default and supports opt-out."""
+
+    def test_default_evaluate_creates_fp_and_fn_directories_with_side_by_side_fn_images(
+        self, evaluation_result: SimpleNamespace
+    ) -> None:
+        """Default ``evaluate()`` creates ``false_positive/`` and ``false_negative/`` and renders FN PNGs."""
+        from PIL import Image
+
+        fp_dir = Path(evaluation_result.output_dir) / "false_positive"
+        fn_dir = Path(evaluation_result.output_dir) / "false_negative"
+        assert fp_dir.is_dir()
+        assert fn_dir.is_dir()
+        fn_images = list(fn_dir.glob("*.png"))
+        assert fn_images, "untrained nano_model should miss GT boxes and produce FN comparison images"
+        with Image.open(fn_images[0]) as rendered:
+            # Side-by-side canvas is wider than 2x a single 224px synthetic image.
+            assert rendered.size[0] > 224 * 2
+
+    def test_save_fp_fn_false_writes_no_fp_fn_directories(
+        self, nano_model: RFDETRNano, synthetic_shape_dataset_dir: Path, tmp_path: Path
+    ) -> None:
+        """Passing ``save_fp_fn=False`` skips generating ``false_positive/`` and ``false_negative/`` outputs."""
+        out_dir = tmp_path / "eval_no_fp_fn"
+        nano_model.evaluate(
+            dataset_dir=str(synthetic_shape_dataset_dir),
+            split="test",
+            save_fp_fn=False,
+            device="cpu",
+            output_dir=str(out_dir),
+            batch_size=4,
+            num_workers=0,
+            tensorboard=False,
+        )
+        assert not (out_dir / "false_positive").exists()
+        assert not (out_dir / "false_negative").exists()
+
+    @pytest.mark.parametrize("bad_kwargs", [{"conf_threshold": 1.5}, {"iou_threshold": -0.1}])
+    def test_invalid_fp_fn_thresholds_raise_value_error(
+        self, nano_model: RFDETRNano, tmp_path: Path, bad_kwargs: dict[str, float]
+    ) -> None:
+        """Out-of-range ``conf_threshold`` or ``iou_threshold`` raises ``ValueError``."""
+        with pytest.raises(ValueError):
+            nano_model.evaluate(dataset_dir=str(tmp_path), split="test", **bad_kwargs)
+
+
 def _mock_trainer() -> Any:
     """Return a MagicMock standing in for the PTL ``Trainer`` returned by ``build_trainer``.
 
