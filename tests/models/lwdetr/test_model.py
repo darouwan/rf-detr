@@ -25,9 +25,10 @@ layer's masks alone unless ``all_layer_masks=True`` asks for the rest.
 import builtins
 import json
 import math
+import sys
 import warnings
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -208,6 +209,60 @@ class TestEvaluateFPFNOutputs:
         """Out-of-range ``conf_threshold`` or ``iou_threshold`` raises ``ValueError``."""
         with pytest.raises(ValueError):
             nano_model.evaluate(dataset_dir=str(tmp_path), split="test", **bad_kwargs)
+
+    def test_evaluate_clearml_uploads_fp_fn_debug_samples(
+        self,
+        nano_model: RFDETRNano,
+        synthetic_shape_dataset_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Passing ``clearml=True`` in ``evaluate()`` uploads FP/FN comparison images to ClearML Debug Samples."""
+        recorded_reports: list[dict[str, object]] = []
+        flush_calls: list[bool] = []
+        init_calls: list[dict[str, object]] = []
+        closed: list[bool] = []
+
+        class _FakeTask:
+            TaskTypes = SimpleNamespace(testing="testing")
+
+            @staticmethod
+            def current_task() -> None:
+                return None
+
+            @staticmethod
+            def init(**kwargs: object) -> SimpleNamespace:
+                init_calls.append(kwargs)
+                logger = SimpleNamespace(
+                    report_image=lambda **report_kwargs: recorded_reports.append(report_kwargs),
+                    flush=lambda wait=False: flush_calls.append(bool(wait)),
+                )
+                return SimpleNamespace(get_logger=lambda: logger, close=lambda: closed.append(True))
+
+        fake_clearml = ModuleType("clearml")
+        fake_clearml.Task = _FakeTask  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "clearml", fake_clearml)
+
+        out_dir = tmp_path / "eval_clearml"
+        nano_model.evaluate(
+            dataset_dir=str(synthetic_shape_dataset_dir),
+            split="test",
+            device="cpu",
+            output_dir=str(out_dir),
+            batch_size=4,
+            num_workers=0,
+            tensorboard=False,
+            clearml=True,
+            project="my-eval-project",
+            run="my-eval-run",
+        )
+
+        assert init_calls == [{"project_name": "my-eval-project", "task_name": "my-eval-run", "task_type": "testing"}]
+        assert len(recorded_reports) >= 1
+        assert all(entry["title"] in {"false_positive", "false_negative"} for entry in recorded_reports)
+        assert all(entry["max_image_history"] == -1 for entry in recorded_reports)
+        assert flush_calls == [True]
+        assert closed == [True]
 
 
 def _mock_trainer() -> Any:
