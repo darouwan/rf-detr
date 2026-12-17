@@ -21,6 +21,8 @@ from rfdetr.evaluation.fp_fn import ImageFPFNResult
 _NORMAL_COLOR = Color(0, 200, 83)
 _FP_COLOR = Color(255, 45, 45)
 _FN_COLOR = Color(255, 140, 0)
+_BOX_OPACITY = 0.55
+_LABEL_OPACITY = 0.75
 _HEADER_BG_RGB = (28, 28, 28)
 _DIVIDER_RGB = (45, 45, 45)
 _HEADER_TEXT_RGB = (240, 240, 240)
@@ -43,6 +45,13 @@ def _format_class_name(class_id: int, class_id_to_name: Mapping[int, str] | None
     return str(class_id)
 
 
+def _to_pil_rgb(image: Image.Image | NDArray[np.uint8]) -> Image.Image:
+    """Ensure an annotated image is an RGB :class:`PIL.Image.Image`."""
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    return Image.fromarray(np.asarray(image, dtype=np.uint8)).convert("RGB")
+
+
 def _annotate_boxes(
     scene: Image.Image,
     boxes: NDArray[np.float32],
@@ -54,10 +63,13 @@ def _annotate_boxes(
     thickness: int,
     text_scale: float,
     text_padding: int,
+    box_opacity: float = _BOX_OPACITY,
+    label_opacity: float = _LABEL_OPACITY,
 ) -> Image.Image:
-    """Draw bounding boxes and labels onto ``scene`` when ``boxes`` is non-empty."""
+    """Draw semi-transparent bounding boxes and labels onto ``scene`` when ``boxes`` is non-empty."""
     if len(boxes) == 0:
         return scene
+    base = _to_pil_rgb(scene)
     detections = Detections(
         xyxy=np.asarray(boxes, dtype=np.float32),
         class_id=np.asarray(labels, dtype=np.int64),
@@ -70,11 +82,10 @@ def _annotate_boxes(
         text_padding=text_padding,
         text_position=Position.TOP_LEFT,
     )
-    annotated = box_annotator.annotate(scene=scene, detections=detections)
-    annotated = label_annotator.annotate(scene=annotated, detections=detections, labels=text_labels)
-    if not isinstance(annotated, Image.Image):
-        return Image.fromarray(np.asarray(annotated, dtype=np.uint8))
-    return annotated
+    box_layer = _to_pil_rgb(box_annotator.annotate(scene=base.copy(), detections=detections))
+    blended = Image.blend(base, box_layer, alpha=box_opacity)
+    label_layer = _to_pil_rgb(label_annotator.annotate(scene=blended.copy(), detections=detections, labels=text_labels))
+    return Image.blend(blended, label_layer, alpha=label_opacity)
 
 
 def _draw_header_panel(
@@ -178,10 +189,10 @@ def render_fp_fn_comparison(
     base_rgb = image.convert("RGB")
     width, height = base_rgb.size
     scale_factor = max(min(width, height) / 640.0, 0.5)
-    normal_thickness = max(2, round(2 * scale_factor))
-    highlight_thickness = max(3, round(3.5 * scale_factor))
-    text_scale = min(max(0.35, 0.45 * scale_factor), 0.9)
-    text_padding = max(2, round(3 * scale_factor))
+    normal_thickness = max(1, round(scale_factor))
+    highlight_thickness = max(1, round(1.5 * scale_factor))
+    text_scale = min(max(0.32, 0.4 * scale_factor), 0.8)
+    text_padding = max(2, round(2.5 * scale_factor))
 
     left_scene = base_rgb.copy()
     right_scene = base_rgb.copy()
