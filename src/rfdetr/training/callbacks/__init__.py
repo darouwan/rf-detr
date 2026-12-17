@@ -10,6 +10,7 @@ from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
 from rfdetr.training.callbacks.confusion_matrix import ConfusionMatrixCallback
 from rfdetr.training.callbacks.drop_schedule import DropPathCallback
 from rfdetr.training.callbacks.ema import RFDETREMACallback
+from rfdetr.training.callbacks.fp_fn import FPFNVisualizationCallback
 from rfdetr.training.callbacks.gpu_memory_progress_bar import (
     GPUMemoryRichProgressBar,
     GPUMemoryTQDMProgressBar,
@@ -20,8 +21,9 @@ __all__ = [
     "COCOEvalCallback",
     "ConfusionMatrixCallback",
     "DropPathCallback",
+    "FPFNVisualizationCallback",
     "GPUMemoryRichProgressBar",
     "GPUMemoryTQDMProgressBar",
-    "RFDETREMACallback",
+    "RFDREMACallback",
     "RFDETREarlyStopping",
 ]
