@@ -1772,10 +1772,12 @@ class RFDETR:
         ``num_workers``, ...); they are handled identically via the shared :func:`_prepare_run_config`. This parity is
         for convenience — the same kwargs dict used for :meth:`train` can be reused here — not a guarantee every field
         has an effect. Training-only fields (``epochs``, ``lr``, ``weight_decay``, ``ema``, ``early_stopping``,
-        ``run``, ``project``, ``checkpoint_interval``, ``tensorboard``/``wandb``/``mlflow``/``clearml``, and similar)
-        are silently accepted and ignored: ``evaluate()`` runs through an eval-only trainer
-        (``include_training_callbacks=False``) that never builds EMA, drop-path, checkpointing, early-stopping, or
-        logger callbacks, so those fields have nothing to attach to.
+        ``checkpoint_interval``, ``tensorboard``/``wandb``/``mlflow``, and similar) are silently accepted and
+        ignored: ``evaluate()`` runs through an eval-only trainer (``include_training_callbacks=False``) that never
+        builds EMA, drop-path, checkpointing, early-stopping, or training logger callbacks. When ``save_fp_fn`` is
+        enabled, ``clearml=True`` (or an already active ``clearml.Task.current_task()`` unless ``clearml=False`` is
+        passed) uploads saved ``false_positive`` and ``false_negative`` comparison images to ClearML Debug Samples
+        using ``project`` and ``run`` as the task project/name when initializing a task.
 
         Unlike :meth:`train`, this method never adapts the detection head to the dataset: the model is evaluated exactly
         as configured. If the dataset's class count differs from the model's ``num_classes`` a :class:`UserWarning` is
@@ -1955,6 +1957,7 @@ class RFDETR:
                 if isinstance(raw_model_names, (list, tuple))
                 else (list(config.class_names) if isinstance(getattr(config, "class_names", None), list) else None)
             )
+            clearml_upload = bool(config.clearml) if "clearml" in config.model_fields_set else None
             trainer.callbacks.append(
                 FPFNVisualizationCallback(
                     output_dir=config.output_dir,
@@ -1962,6 +1965,9 @@ class RFDETR:
                     iou_threshold=validated_iou,
                     segmentation=getattr(eval_model_config, "segmentation_head", False) is True,
                     fallback_class_names=fallback_names,
+                    clearml_upload=clearml_upload,
+                    clearml_project=config.project,
+                    clearml_task_name=config.run,
                 )
             )
 

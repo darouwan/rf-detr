@@ -26,11 +26,90 @@ from rfdetr.evaluation.fp_fn import match_image_fp_fn, validate_fp_fn_thresholds
 from rfdetr.evaluation.matching import resize_masks_nearest
 from rfdetr.training.callbacks.coco_eval import _SPLIT_DATASET_ATTRS, _split_coco_api
 from rfdetr.utilities.box_ops import box_cxcywh_to_xyxy
-from rfdetr.utilities.distributed import is_dist_avail_and_initialized
+from rfdetr.utilities.distributed import all_gather, is_dist_avail_and_initialized
 from rfdetr.utilities.logger import get_logger
 from rfdetr.visualize.fp_fn import save_fp_fn_comparison
 
 logger = get_logger()
+
+
+def _upload_debug_samples_to_clearml(
+    fp_paths: Sequence[Path],
+    fn_paths: Sequence[Path],
+    *,
+    split: str,
+    clearml_upload: bool | None,
+    project_name: str | None,
+    task_name: str | None,
+) -> int:
+    """Upload saved FP/FN comparison images to ClearML Debug Samples when enabled or active.
+
+    Args:
+        fp_paths: Saved false-positive comparison PNG paths.
+        fn_paths: Saved false-negative comparison PNG paths.
+        split: Evaluated dataset split name (e.g. ``"val"`` or ``"test"``).
+        clearml_upload: ``True`` to initialize a ClearML task if none is active, ``False`` to disable upload even
+            when a task is active, or ``None`` (auto) to upload only when ``Task.current_task()`` is already active.
+        project_name: ClearML project name used when initializing a new task (defaults to ``"rfdetr"``).
+        task_name: ClearML task name used when initializing a new task (defaults to ``f"evaluate-{split}"``).
+
+    Returns:
+        Number of debug sample images reported to ClearML.
+    """
+    if clearml_upload is False:
+        return 0
+    if not fp_paths and not fn_paths and clearml_upload is None:
+        return 0
+
+    try:
+        from clearml import Task
+    except ImportError as exc:
+        if clearml_upload is True:
+            logger.warning("ClearML debug sample upload disabled: %s. Install with: pip install clearml", exc)
+        return 0
+
+    active_task = Task.current_task()
+    created_task = None
+    if active_task is None:
+        if clearml_upload is not True:
+            return 0
+        try:
+            created_task = Task.init(
+                project_name=project_name or "rfdetr",
+                task_name=task_name or f"evaluate-{split}",
+                task_type=Task.TaskTypes.testing,
+            )
+            active_task = created_task
+        except Exception as exc:
+            logger.warning("Failed to initialize ClearML task for FP/FN debug samples: %s", exc)
+            return 0
+
+    uploaded = 0
+    try:
+        clearml_logger = active_task.get_logger()
+        for title, paths in (("false_positive", fp_paths), ("false_negative", fn_paths)):
+            for image_path in paths:
+                if not image_path.is_file():
+                    continue
+                clearml_logger.report_image(
+                    title=title,
+                    series=image_path.stem,
+                    iteration=0,
+                    local_path=str(image_path),
+                    max_image_history=-1,
+                    delete_after_upload=False,
+                )
+                uploaded += 1
+        clearml_logger.flush(wait=True)
+    except Exception as exc:
+        logger.warning("Failed to upload FP/FN debug samples to ClearML: %s", exc)
+    finally:
+        if created_task is not None:
+            try:
+                created_task.close()
+            except Exception as exc:
+                logger.warning("Failed to close ClearML evaluation task cleanly: %s", exc)
+    return uploaded
 
 
 def _sanitize_stem(raw_name: str) -> str:
@@ -55,6 +134,11 @@ class FPFNVisualizationCallback(Callback):
         iou_threshold: Minimum IoU overlap threshold in ``[0.0, 1.0]``.
         segmentation: When ``True`` and masks are available, match using mask IoU instead of box IoU.
         fallback_class_names: Optional fallback class names when the DataModule exposes none.
+        clearml_upload: ClearML debug-sample upload policy: ``True`` uploads (initializing a ClearML task if none is
+            active), ``False`` disables ClearML upload, and ``None`` (default) uploads automatically when an active
+            ``clearml.Task.current_task()`` exists.
+        clearml_project: ClearML project name when initializing a new task.
+        clearml_task_name: ClearML task name when initializing a new task.
     """
 
     def __init__(
@@ -65,6 +149,9 @@ class FPFNVisualizationCallback(Callback):
         iou_threshold: float = 0.5,
         segmentation: bool = False,
         fallback_class_names: Sequence[str] | None = None,
+        clearml_upload: bool | None = None,
+        clearml_project: str | None = None,
+        clearml_task_name: str | None = None,
     ) -> None:
         super().__init__()
         validated_conf, validated_iou = validate_fp_fn_thresholds(conf_threshold, iou_threshold)
@@ -73,6 +160,9 @@ class FPFNVisualizationCallback(Callback):
         self._iou_threshold = validated_iou
         self._segmentation = bool(segmentation)
         self._fallback_class_names = list(fallback_class_names) if fallback_class_names is not None else None
+        self._clearml_upload = clearml_upload
+        self._clearml_project = clearml_project
+        self._clearml_task_name = clearml_task_name
 
         self._use_segm_matching: bool = self._segmentation
         self._cat_id_to_name: dict[int, str] = {}
@@ -84,9 +174,12 @@ class FPFNVisualizationCallback(Callback):
         self._output_stems_by_id: dict[int, str] = {}
         self._used_stems: set[str] = set()
         self._sample_counter: int = 0
+        self._saved_fp_paths: list[Path] = []
+        self._saved_fn_paths: list[Path] = []
 
         self.fp_count: int = 0
         self.fn_count: int = 0
+        self.uploaded_clearml_count: int = 0
 
     @property
     def fp_dir(self) -> Path:
@@ -168,8 +261,11 @@ class FPFNVisualizationCallback(Callback):
         """Reset per-epoch counters and DistributedSampler padding trackers."""
         self.fp_count = 0
         self.fn_count = 0
+        self.uploaded_clearml_count = 0
         self._sample_counter = 0
         self._used_stems = set()
+        self._saved_fp_paths = []
+        self._saved_fn_paths = []
         self._reset_padding_filter(dataloaders)
 
     def _prepare_split_metadata(self, trainer: Any, *, split: Literal["val", "test"]) -> None:
@@ -476,7 +572,7 @@ class FPFNVisualizationCallback(Callback):
 
             stem = self._resolve_output_stem(image_id)
             if result.has_fp:
-                save_fp_fn_comparison(
+                saved_fp = save_fp_fn_comparison(
                     pil_image,
                     result,
                     self.fp_dir / f"{stem}.png",
@@ -486,9 +582,10 @@ class FPFNVisualizationCallback(Callback):
                     iou_threshold=self._iou_threshold,
                     image_name=stem,
                 )
+                self._saved_fp_paths.append(saved_fp)
                 self.fp_count += 1
             if result.has_fn:
-                save_fp_fn_comparison(
+                saved_fn = save_fp_fn_comparison(
                     pil_image,
                     result,
                     self.fn_dir / f"{stem}.png",
@@ -498,17 +595,27 @@ class FPFNVisualizationCallback(Callback):
                     iou_threshold=self._iou_threshold,
                     image_name=stem,
                 )
+                self._saved_fn_paths.append(saved_fn)
                 self.fn_count += 1
 
     def _finalize_epoch(self, trainer: Any, pl_module: Any, *, split: str) -> None:
-        """Reduce per-rank FP/FN counts across DDP and log output directory summary."""
+        """Reduce per-rank FP/FN counts across DDP, log summary, and upload debug samples to ClearML."""
         total_fp = self.fp_count
         total_fn = self.fn_count
+        all_fp_paths = list(self._saved_fp_paths)
+        all_fn_paths = list(self._saved_fn_paths)
         if is_dist_avail_and_initialized():
             counts = torch.tensor([total_fp, total_fn], dtype=torch.int64, device=getattr(pl_module, "device", "cpu"))
             dist.all_reduce(counts, op=dist.ReduceOp.SUM)
             total_fp = int(counts[0].item())
             total_fn = int(counts[1].item())
+            gathered_paths = all_gather(([str(path) for path in all_fp_paths], [str(path) for path in all_fn_paths]))
+            if getattr(trainer, "is_global_zero", True):
+                all_fp_paths = sorted({Path(item) for rank_fp, _ in gathered_paths for item in rank_fp})
+                all_fn_paths = sorted({Path(item) for _, rank_fn in gathered_paths for item in rank_fn})
+        else:
+            all_fp_paths = sorted(all_fp_paths)
+            all_fn_paths = sorted(all_fn_paths)
 
         if not getattr(trainer, "is_global_zero", True):
             return
@@ -526,6 +633,17 @@ class FPFNVisualizationCallback(Callback):
             self._conf_threshold,
             self._iou_threshold,
         )
+        uploaded = _upload_debug_samples_to_clearml(
+            all_fp_paths,
+            all_fn_paths,
+            split=split,
+            clearml_upload=self._clearml_upload,
+            project_name=self._clearml_project,
+            task_name=self._clearml_task_name,
+        )
+        self.uploaded_clearml_count = uploaded
+        if uploaded > 0:
+            logger.info("Uploaded %d FP/FN debug sample image(s) to ClearML.", uploaded)
 
 
 __all__: list[str] = ["FPFNVisualizationCallback"]
