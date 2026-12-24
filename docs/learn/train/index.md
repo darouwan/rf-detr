@@ -307,6 +307,7 @@ print(metrics["test/mAP_50_95"])
     - `<output_dir>/<split>/false_positive/`: left panel shows Ground Truth; right panel shows model predictions with false-positive boxes highlighted in red.
     - `<output_dir>/<split>/false_negative/`: left panel shows Ground Truth with false-negative boxes highlighted in orange; right panel shows model predictions.
     - Boxes are drawn thin and semi-transparent with panel titles and color legends in the header. Pass `save_fp_fn=False` to disable writing comparison images.
+    - If a ClearML task is already active (`clearml.Task.current_task()`), saved comparison images are automatically uploaded to ClearML Debug Samples under `<split>/false_positive` and `<split>/false_negative` (pass `clearml=False` to disable). You can also pass `clearml=True` (with optional `project` and `run`) to initialize a ClearML evaluation task and upload debug samples automatically.
 - The detection head is never adapted to the dataset — the model is evaluated exactly as configured. If the dataset's class count differs from the model's `num_classes`, a warning is emitted and evaluation proceeds unchanged.
 - Evaluation writes no checkpoints or training logs to `output_dir`.
 - `evaluate()` accepts the same keyword arguments as `train()` for convenience, but training-only fields (`epochs`, `lr`, `ema`, `early_stopping`, logger flags, etc.) have no effect — evaluation runs through an eval-only trainer that never builds those callbacks.
